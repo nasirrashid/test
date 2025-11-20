@@ -1,0 +1,683 @@
+// This work is licensed under a Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) https://creativecommons.org/licenses/by-nc-sa/4.0/
+// © LuxAlgo - Modified to Strategy
+
+//@version=6
+strategy("Breakout Strategy", 'Breakout', max_lines_count=500, max_boxes_count=500, max_labels_count=500, max_bars_back=2000, overlay=true)
+
+//------------------------------------------------------------------------------
+//Settings
+//-----------------------------------------------------------------------------{
+s5             = '     '
+s7             = '       ' 
+s10            = '          '
+opt            = input.string   (    'HTF'     ,'Option:  '+s10 , options=           [   'HTF'  ,    'Mult'   ]          , inline='a', group='Set Higher TimeFrame')
+res            = input.timeframe(     'D'      , '• HTF' +s10+s5                                                         , inline='b', group='Set Higher TimeFrame')
+mlt            = input.int      (      3       , '• Mult'+s10+s5, minval =1, maxval =20, tooltip='Multiple of Current TF', inline='c', group='Set Higher TimeFrame')
+
+iTP            = input.string   (   'W : L'    , 'SL / TP   '   , options=           [  'W : L' ,  'W% : L%'  ]          , inline='1', group='Set Win / Loss Level', tooltip='This affects VISUAL boxes only, not actual strategy TP/SL')
+w              = input.int      (      2       ,  'W : L'+s7    , minval = 0                                             , inline='3', group='Set Win / Loss Level')
+l              = input.int      (      1       ,    ':'         , minval = 0            , tooltip='-> Loss Settings (L)' , inline='3', group='Set Win / Loss Level')
+percW          = input.float    (      5       , 'W% : L%'      , minval = 0.01                                          , inline='2', group='Set Win / Loss Level') / 100
+percL          = input.float    (      2       ,    ':'         , minval = 0.01                                          , inline='2', group='Set Win / Loss Level') / 100
+
+loss           = input.string   (    'RCM'     ,  'Base:'+s7+s10, options=          ['RCM', 'ATR', 'Last Swing']         , inline='4', group=  'Loss Settings (L)', tooltip='This affects VISUAL boxes only, not actual strategy TP/SL' )
+RcmAtrM        = input.int      (      3       ,'• Multiple'+s10, minval =1, maxval =20 , tooltip=   'Multiple Of:\n• Average True Range\n• Range Cumulative Mean'     
+                                                                                                                         , inline='5', group=  'Loss Settings (L)' )
+len            = input.int      (     10       ,'• Swing Length', minval =1, maxval =20 , tooltip='Swing (Length Left)'  , inline='6', group=  'Loss Settings (L)' )
+
+INV            = color.new      (color.blue  , 100)
+cTP            = input.color    (#2157f3     ,'TP')
+cSL            = input.color    (#ff5d00     ,'SL')
+
+border         = input.string   (line.style_dotted, 'Borders', options=[line.style_solid, line.style_dashed, line.style_dotted], tooltip=  "When TP/SL not reached")
+
+bcol           = input.bool     (    true      ,                                  'Show Timeframe Change'                            , group=        "Extra"       )
+falseOutBreak  = input.bool     (    true      ,                                  'Detect False Breakout'                            , inline = 'cFail', group=        "Extra"       ), x = falseOutBreak ? 2 : 0
+cFail          = input.color    (  color.new(color.fuchsia, 80),                ''                                                 , inline = 'cFail', group=        "Extra"       )
+stopAtEndHTF   = input.bool     (    false     ,                                'Cancel TP/SL at end of HTF'                         , group=        "Extra"       )
+
+//-----------------------------------------------------------------------------}
+//NEW STRATEGY SETTINGS
+//-----------------------------------------------------------------------------{
+// Quick Mode
+quickMode = input.bool(false, "🚀 Quick Mode (Disable All Filters)", group="Strategy Settings", tooltip="Enable to match original indicator signals - disables all filters")
+
+signalInterval = input.int(0, "Signal Interval (minutes)", minval=0, group="Strategy Settings", tooltip="Set to 0 for no interval restriction")
+use50PercentSL = input.bool(true, "Use 50% SL for 100%+ candles", group="Strategy Settings")
+allowMultiplePositions = input.bool(true, "Allow New Signals While in Position", group="Strategy Settings", tooltip="If enabled, new signals can open trades even while already in a position")
+
+// NEW SL/TP SETTINGS
+swingLookback = input.int(10, "Swing Lookback Period", minval=5, maxval=50, group="SL/TP Settings", tooltip="Number of candles to look back for swing high/low")
+beRatio = input.float(0.5, "Break Even Ratio", minval=0.1, maxval=2.0, step=0.1, group="SL/TP Settings", tooltip="Move to BE when profit reaches this ratio (0.5 = 50% of risk)")
+trailRatio = input.float(0.5, "Trail Start Ratio", minval=0.1, maxval=2.0, step=0.1, group="SL/TP Settings", tooltip="Start trailing after this profit ratio")
+riskRewardRatio = input.float(2.0, "Risk:Reward Ratio", minval=1.0, maxval=5.0, step=0.5, group="SL/TP Settings")
+
+// STOP LOSS RULES
+useMaxSLPoints = input.bool(true, "Limit Stop Loss Distance", group="Stop Loss Rules", tooltip="Cap stop loss at maximum points")
+maxSLPoints = input.float(100, "Maximum SL Points", minval=10, maxval=500, step=10, group="Stop Loss Rules", tooltip="If SL > this, reduce to 50% of max")
+reducedSLPoints = input.float(50, "Reduced SL Points", minval=5, maxval=250, step=5, group="Stop Loss Rules", tooltip="SL distance when max is exceeded")
+
+// DAILY LOSS LIMIT
+useDailyLossLimit = input.bool(true, "Use Daily Loss Limit", group="Risk Management", tooltip="Stop trading when daily loss limit is reached")
+dailyLossLimit = input.float(1000, "Daily Loss Limit ($)", minval=100, maxval=10000, step=100, group="Risk Management", tooltip="Maximum loss allowed per day in dollars")
+
+// POSITION SIZING BY TIME
+useTimBasedSize = input.bool(true, "Use Time-Based Position Sizing", group="Position Sizing")
+nightContracts = input.int(5, "Night Contracts (16:00-07:00)", minval=1, maxval=100, group="Position Sizing")
+dayContracts = input.int(2, "Day Contracts (07:00-16:00)", minval=1, maxval=100, group="Position Sizing")
+
+// PYRAMIDING SETTINGS
+usePyramiding = input.bool(true, "Use Pyramiding (Add Positions)", group="Pyramiding")
+pyramidAddSize = input.int(1, "Add Contracts per Level", minval=1, maxval=10, group="Pyramiding", tooltip="How many contracts to add at each pyramid level")
+pyramidStartRatio = input.float(1.5, "Start Adding at Ratio", minval=1.0, maxval=3.0, step=0.5, group="Pyramiding", tooltip="Start pyramiding at 1.5R profit")
+pyramidInterval = input.float(0.5, "Add Every X Ratio", minval=0.25, maxval=1.0, step=0.25, group="Pyramiding", tooltip="Add contracts every 0.5R")
+
+// Backtest Time Range
+useBacktestRange = input.bool(false, "Use Backtest Time Range", group="Backtest Period")
+backtestStartDate = input.time(timestamp("01 Jan 2024 00:00 +0000"), "Start Date", group="Backtest Period")
+backtestEndDate = input.time(timestamp("31 Dec 2024 23:59 +0000"), "End Date", group="Backtest Period")
+
+// Check if current bar is within backtest range
+inBacktestPeriod = useBacktestRange ? (time >= backtestStartDate and time <= backtestEndDate) : true
+
+// Trading Hours - Three Separate Tick Sessions
+useSessionFilter = input.bool(false, "Use Trading Hours Filter", group="Trading Hours", tooltip="Enable to filter trades by session times")
+
+// Session 1 Controls
+useSession1 = input.bool(true, "Enable Session 1", group="Trading Hours - Session 1", tooltip="Enable/disable this trading session")
+session1StartHour = input.int(2, "Start Hour", minval=0, maxval=23, group="Trading Hours - Session 1", inline="s1start")
+session1StartMin = input.int(0, "Start Minute", minval=0, maxval=59, group="Trading Hours - Session 1", inline="s1start")
+session1EndHour = input.int(5, "End Hour", minval=0, maxval=23, group="Trading Hours - Session 1", inline="s1end")
+session1EndMin = input.int(0, "End Minute", minval=0, maxval=59, group="Trading Hours - Session 1", inline="s1end")
+
+// Session 2 Controls
+useSession2 = input.bool(true, "Enable Session 2", group="Trading Hours - Session 2", tooltip="Enable/disable this trading session")
+session2StartHour = input.int(8, "Start Hour", minval=0, maxval=23, group="Trading Hours - Session 2", inline="s2start")
+session2StartMin = input.int(30, "Start Minute", minval=0, maxval=59, group="Trading Hours - Session 2", inline="s2start")
+session2EndHour = input.int(11, "End Hour", minval=0, maxval=23, group="Trading Hours - Session 2", inline="s2end")
+session2EndMin = input.int(0, "End Minute", minval=0, maxval=59, group="Trading Hours - Session 2", inline="s2end")
+
+// Session 3 Controls
+useSession3 = input.bool(true, "Enable Session 3", group="Trading Hours - Session 3", tooltip="Enable/disable this trading session")
+session3StartHour = input.int(13, "Start Hour", minval=0, maxval=23, group="Trading Hours - Session 3", inline="s3start")
+session3StartMin = input.int(0, "Start Minute", minval=0, maxval=59, group="Trading Hours - Session 3", inline="s3start")
+session3EndHour = input.int(17, "End Hour", minval=0, maxval=23, group="Trading Hours - Session 3", inline="s3end")
+session3EndMin = input.int(0, "End Minute", minval=0, maxval=59, group="Trading Hours - Session 3", inline="s3end")
+
+// Trading Days
+useDayFilter = input.bool(false, "Use Trading Days Filter", group="Trading Days", tooltip="Enable to filter trades by specific days of the week")
+tradeMonday = input.bool(true, "Monday", group="Trading Days", inline="days1")
+tradeTuesday = input.bool(true, "Tuesday", group="Trading Days", inline="days1")
+tradeWednesday = input.bool(true, "Wednesday", group="Trading Days", inline="days1")
+tradeThursday = input.bool(true, "Thursday", group="Trading Days", inline="days2")
+tradeFriday = input.bool(true, "Friday", group="Trading Days", inline="days2")
+tradeSaturday = input.bool(false, "Saturday", group="Trading Days", inline="days2")
+tradeSunday = input.bool(false, "Sunday", group="Trading Days", inline="days3")
+
+// Check if current day is allowed for trading
+currentDayOfWeek = dayofweek(time)
+isTradingDay = not useDayFilter or 
+     (currentDayOfWeek == dayofweek.monday and tradeMonday) or
+     (currentDayOfWeek == dayofweek.tuesday and tradeTuesday) or
+     (currentDayOfWeek == dayofweek.wednesday and tradeWednesday) or
+     (currentDayOfWeek == dayofweek.thursday and tradeThursday) or
+     (currentDayOfWeek == dayofweek.friday and tradeFriday) or
+     (currentDayOfWeek == dayofweek.saturday and tradeSaturday) or
+     (currentDayOfWeek == dayofweek.sunday and tradeSunday)
+
+// Check if current time is within trading hours
+currentHour = hour(time)
+currentMinute = minute(time)
+
+// Convert current time to minutes since midnight for easier comparison
+currentTimeInMinutes = currentHour * 60 + currentMinute
+
+// Session 1 time range in minutes
+session1StartInMinutes = session1StartHour * 60 + session1StartMin
+session1EndInMinutes = session1EndHour * 60 + session1EndMin
+
+// Session 2 time range in minutes
+session2StartInMinutes = session2StartHour * 60 + session2StartMin
+session2EndInMinutes = session2EndHour * 60 + session2EndMin
+
+// Session 3 time range in minutes
+session3StartInMinutes = session3StartHour * 60 + session3StartMin
+session3EndInMinutes = session3EndHour * 60 + session3EndMin
+
+// Check if in each session (with enable/disable control)
+inSession1 = useSession1 and currentTimeInMinutes >= session1StartInMinutes and currentTimeInMinutes < session1EndInMinutes
+inSession2 = useSession2 and currentTimeInMinutes >= session2StartInMinutes and currentTimeInMinutes < session2EndInMinutes
+inSession3 = useSession3 and currentTimeInMinutes >= session3StartInMinutes and currentTimeInMinutes < session3EndInMinutes
+
+inTradingHours = quickMode ? true : (useSessionFilter ? (inSession1 or inSession2 or inSession3) : true)
+
+//-----------------------------------------------------------------------------}
+//Calculations
+//-----------------------------------------------------------------------------{
+n  = bar_index
+
+ph = fixnan(ta.pivothigh(len, 1))
+pl = fixnan(ta.pivotlow (len, 1))
+
+atr= ta.atr(200)
+rcm= ta.cum(high - low) / (n+1)
+
+//-----------------------------------------------------------------------------}
+//UDT
+//-----------------------------------------------------------------------------{
+type Tbreak 
+    bool  act 
+    int   idx 
+    float prc
+    float stp
+    bool  fail
+    float tp 
+    bool  prof
+
+//-----------------------------------------------------------------------------}
+//Methods/Functions
+//-----------------------------------------------------------------------------{
+p(int x, float y) => chart.point.from_index(x, y)
+
+method box(string s, Tbreak obj) => 
+    box.new(obj.idx, obj.prc, n, obj.tp , bgcolor= color.new(cTP, 85), border_color= 
+     s == 'fail' ? INV : s == 'prof' or   (obj.prc > obj.stp and close > obj.prc) 
+                                     or   (obj.prc < obj.stp and close < obj.prc)                                         ?  cTP   : INV             ,
+     border_style =      s == 'none' and ((obj.prc > obj.stp and close > obj.prc and close < obj.tp and close > obj.stp) 
+                                     or   (obj.prc < obj.stp and close < obj.prc and close > obj.tp and close < obj.stp)) ? border : line.style_solid)
+
+    box.new(obj.idx, obj.prc, n, obj.stp, bgcolor= color.new(cSL, 85), border_color= 
+     s == 'prof' ? INV : s == 'fail' or   (obj.prc > obj.stp and close < obj.prc) 
+                                     or   (obj.prc < obj.stp and close > obj.prc)                                         ?  cSL   : INV             ,
+     border_style =      s == 'none' and ((obj.prc > obj.stp and close < obj.prc and close < obj.tp and close > obj.stp) 
+                                     or   (obj.prc < obj.stp and close > obj.prc and close > obj.tp and close < obj.stp)) ? border : line.style_solid)
+
+method update(Tbreak br, bool a, int i, float p, float s, bool f, float t, bool w) => br.act := a, br.idx := i, br.prc := p, br.stp := s, br.fail := f, br.tp := t, br.prof := w
+
+method lab(string s, string pos, color col, color txtcol) => label.new(
+               n                   , close
+             , yloc      = pos == 'top' ? yloc.abovebar          : yloc.belowbar
+             , style     = pos == 'top' ? label.style_label_down : label.style_label_up
+             , color     = col
+             , textcolor = txtcol
+             , size      = size.small
+             , text      = s
+             )
+
+res() => 
+    M = timeframe.multiplier * mlt, strM = str.tostring(M)
+    opt == 'HTF'  ? timeframe.in_seconds(timeframe.period) 
+                 >= timeframe.in_seconds(res)           
+                  ? '' 
+                  : res 
+              : timeframe.isdaily    ? strM   + 'D'  
+              : timeframe.isweekly   ? strM   + 'W' 
+              : timeframe.ismonthly  ? strM   + 'M' 
+         : M >= 1440 
+         ? str.tostring(math.round(M / 1440)) + 'D' 
+         : strM
+
+formatRes(res) => 
+    out = res
+    if not str.contains(res, 'D') and not str.contains(res, 'W') and not str.contains(res, 'M')
+        nRes = str.tonumber(res)
+        if nRes % 60 == 0
+            out := str.format('{0}{1}', nRes / 60,  'h' )
+        else
+            out := str.format('{0}{1}', nRes     , 'min')
+    out
+
+//-----------------------------------------------------------------------------}
+//STRATEGY VARIABLES
+//-----------------------------------------------------------------------------{
+var int lastSignalTime = 0
+var float currentStopLoss = na
+var bool inPosition = false
+var float entryPrice = na
+var float initialRisk = na
+var bool movedToBE = false
+var bool trailingActive = false
+
+// Daily Loss Tracking - FIXED
+var float dailyStartEquity = strategy.initial_capital
+var int currentTradingDay = 0
+var bool dailyLimitReached = false
+
+// Pyramiding tracking
+var int pyramidLevels = 0
+var float lastPyramidRatio = 0.0
+
+// Check if interval time has passed since last signal
+minutesSinceSignal = (time - lastSignalTime) / 60000
+canTrade = quickMode ? true : (signalInterval == 0 ? true : (minutesSinceSignal >= signalInterval or lastSignalTime == 0))
+
+// Get current trading day (using timestamp)
+tradingDay = dayofmonth(time)
+
+// Reset at start of new day - FIXED
+if tradingDay != currentTradingDay
+    dailyStartEquity := strategy.equity
+    dailyLimitReached := false
+    currentTradingDay := tradingDay
+
+// Calculate current day's P&L - FIXED
+currentDayPnL = strategy.equity - dailyStartEquity
+
+// Check if daily loss limit is reached - FIXED
+if useDailyLossLimit and currentDayPnL <= -dailyLossLimit
+    dailyLimitReached := true
+
+// Position sizing based on time
+int timeHour = hour(time)
+int contractSize = useTimBasedSize ? 
+     (timeHour >= 16 or timeHour < 7) ? nightContracts : dayContracts : 1
+
+// Add daily limit check to trading conditions
+canTradeWithLimit = canTrade and not dailyLimitReached
+
+//-----------------------------------------------------------------------------}
+//Execution
+//-----------------------------------------------------------------------------{
+fres = res(), tfCh = timeframe.change(fres) 
+
+var line prevh = na, var crossph = false, var max = high, var max_x1  = 0
+var line prevl = na, var crosspl = false, var min = low , var min_x1  = 0
+
+var countBrOut_TT = 0, var count_F_BrOut_TT = 0, var countTP_TT = 0, var countSL_TT = 0, var countWn_TT = 0, var countLs_TT = 0
+var countBrOut_Bl = 0, var count_F_BrOut_Bl = 0, var countTP_Bl = 0, var countSL_Bl = 0, var countWn_Bl = 0, var countLs_Bl = 0
+var countBrOut_Br = 0, var count_F_BrOut_Br = 0, var countTP_Br = 0, var countSL_Br = 0, var countWn_Br = 0, var countLs_Br = 0
+
+brOutBl = false, falseBl = false, prof_Bl = false, fail_Bl = false, brOutBr = false, falseBr = false, prof_Br = false, fail_Br = false
+
+if tfCh
+    if not crossph
+        prevh.set_x2(max_x1)
+    if not crosspl
+        prevl.set_x2(min_x1)
+
+    prevh  := line.new(max_x1, max, n, max, color = #f23645)
+    prevl  := line.new(min_x1, min, n, min, color = #089981)
+
+    max    := high, max_x1  := n, crossph := false
+    min    := low , min_x1  := n, crosspl := false
+
+else
+    max    := math.max(high     , max  )
+    max_x1 := max  ==  high ? n : max_x1
+
+    min    := math.min(low      , min  )
+    min_x1 := min  ==  low  ? n : min_x1
+
+if not crossph
+    prevh.set_x2(n)
+
+if close > prevh.get_y2()
+    crossph := true
+
+if not crosspl
+    prevl.set_x2(n)
+
+if close < prevl.get_y2()
+    crosspl := true
+   
+var bxTopBreak = Tbreak.new(false, 0, 0.0, 0.0, false, 0.0, false)
+var bxBtmBreak = Tbreak.new(false, 0, 0.0, 0.0, false, 0.0, false)
+
+//Break-out
+ATRok = iTP == 'W : L' and loss == 'ATR' ? n > 200 : true
+
+// Original indicator logic - just check for breakout crossover
+top   = prevh.get_y2(), breakTop = crossph and not crossph[1] and ATRok
+btm   = prevl.get_y2(), breakBtm = crosspl and not crosspl[1] and ATRok
+
+// Simplified entry logic with daily loss limit check and trading hours
+canEnterLong = breakTop and (quickMode or (canTradeWithLimit and inBacktestPeriod and inTradingHours and isTradingDay))
+canEnterShort = breakBtm and (quickMode or (canTradeWithLimit and inBacktestPeriod and inTradingHours and isTradingDay))
+
+//-----------------------------------------------------------------------------}
+//STRATEGY EXECUTION
+//-----------------------------------------------------------------------------{
+
+// Calculate if candle is more than 100%
+candleSize = (high - low) / low * 100
+
+// BULLISH BREAKOUT
+if canEnterLong
+    brOutBl := true
+    countBrOut_TT += 1
+    countBrOut_Bl += 1
+    
+    // Close opposite position if exists
+    if strategy.position_size < 0
+        strategy.close("Short", comment="Close for Long Signal")
+    
+    // STOP LOSS CALCULATION - DEDICATED SECTION
+    // Step 1: Calculate initial stop loss from swing low
+    float initialSwingLow = ta.lowest(low, swingLookback)
+    float initialSLDistance = close - initialSwingLow
+    
+    // Step 2: Apply max SL rule - if SL > 100 points, reduce to 50 points
+    float finalSLDistance = initialSLDistance
+    if useMaxSLPoints and initialSLDistance > maxSLPoints
+        finalSLDistance := reducedSLPoints
+    
+    // Step 3: Calculate final stop loss price
+    float stopLossLong = close - finalSLDistance
+    
+    // Calculate risk and take profit
+    float riskDistance = finalSLDistance
+    float takeProfit = close + (riskDistance * riskRewardRatio)
+    
+    // Enter long position with time-based sizing
+    strategy.entry("Long", strategy.long, qty=contractSize)
+    strategy.exit("Exit Long", "Long", stop=stopLossLong, limit=takeProfit)
+    
+    currentStopLoss := stopLossLong
+    inPosition := true
+    entryPrice := close
+    initialRisk := riskDistance
+    movedToBE := false
+    trailingActive := false
+    pyramidLevels := 0
+    lastPyramidRatio := 0.0
+    lastSignalTime := time
+    
+    // Visual box calculations (for indicator compatibility)
+    ls = stopLossLong
+    pf = iTP == 'W% : L%' 
+       ?  close * (1 + percW) 
+       : loss == 'ATR'
+          ?  close + ((atr * RcmAtrM) * (w/l))
+          : loss == 'RCM'
+              ?  close + ((rcm * RcmAtrM) * (w/l))
+              :  close +   (close - pl)   * (w/l)
+    
+    bxTopBreak.update(true , n , close, ls, false, pf, false)
+
+// BEARISH BREAKOUT
+if canEnterShort
+    brOutBr := true
+    countBrOut_TT += 1
+    countBrOut_Br += 1
+    
+    // Close opposite position if exists
+    if strategy.position_size > 0
+        strategy.close("Long", comment="Close for Short Signal")
+    
+    // STOP LOSS CALCULATION - DEDICATED SECTION
+    // Step 1: Calculate initial stop loss from swing high
+    float initialSwingHigh = ta.highest(high, swingLookback)
+    float initialSLDistance = initialSwingHigh - close
+    
+    // Step 2: Apply max SL rule - if SL > 100 points, reduce to 50 points
+    float finalSLDistance = initialSLDistance
+    if useMaxSLPoints and initialSLDistance > maxSLPoints
+        finalSLDistance := reducedSLPoints
+    
+    // Step 3: Calculate final stop loss price
+    float stopLossShort = close + finalSLDistance
+    
+    // Calculate risk and take profit
+    float riskDistance = finalSLDistance
+    float takeProfit = close - (riskDistance * riskRewardRatio)
+    
+    // Enter short position with time-based sizing
+    strategy.entry("Short", strategy.short, qty=contractSize)
+    strategy.exit("Exit Short", "Short", stop=stopLossShort, limit=takeProfit)
+    
+    currentStopLoss := stopLossShort
+    inPosition := true
+    entryPrice := close
+    initialRisk := riskDistance
+    movedToBE := false
+    trailingActive := false
+    pyramidLevels := 0
+    lastPyramidRatio := 0.0
+    lastSignalTime := time
+    
+    // Visual box calculations (for indicator compatibility)
+    ls = stopLossShort
+    pf = iTP == 'W% : L%' 
+       ?  close * (1 - percW) 
+       : loss == 'ATR'
+          ?  close - ((atr * RcmAtrM) * (w/l))
+           : loss == 'RCM'
+              ?  close - ((rcm * RcmAtrM) * (w/l))
+              :  close -   (ph - close)   * (w/l)
+    
+    bxBtmBreak.update(true , n , close, ls, false, pf, false)
+
+// NEW SL MANAGEMENT: Break Even -> Pyramiding -> Trailing
+// For LONG positions
+if strategy.position_size > 0 and not na(entryPrice) and not na(initialRisk)
+    float currentProfit = close - entryPrice
+    float profitRatio = currentProfit / initialRisk
+    
+    // Step 1: Move to Break Even when profit reaches beRatio (0.5)
+    if not movedToBE and profitRatio >= beRatio
+        currentStopLoss := entryPrice  // Move SL to entry (break even)
+        movedToBE := true
+        strategy.exit("Exit Long", "Long", stop=currentStopLoss)
+    
+    // Step 2: PYRAMIDING - Add contracts at 1.5R and every 0.5R thereafter
+    if usePyramiding and movedToBE and profitRatio >= pyramidStartRatio
+        // Calculate how many pyramid levels we should have
+        levelsAvailable = math.floor((profitRatio - pyramidStartRatio) / pyramidInterval) + 1
+        
+        // Add new pyramid if we haven't reached this level yet
+        if levelsAvailable > pyramidLevels
+            strategy.entry("Long", strategy.long, qty=pyramidAddSize, comment="Add Long +" + str.tostring(pyramidAddSize))
+            pyramidLevels := pyramidLevels + 1
+            lastPyramidRatio := profitRatio
+            
+            // Move SL to 0.5R below current position after adding
+            currentStopLoss := close - (initialRisk * 0.5)
+            strategy.exit("Exit Long", "Long", stop=currentStopLoss)
+    
+    // Step 3: Continue trailing after pyramiding
+    if movedToBE and profitRatio >= trailRatio
+        trailingActive := true
+        float newTrailSL = ta.lowest(low, swingLookback)
+        
+        // Only move stop loss up, never down
+        if newTrailSL > currentStopLoss
+            currentStopLoss := newTrailSL
+            strategy.exit("Exit Long", "Long", stop=currentStopLoss)
+
+// For SHORT positions
+if strategy.position_size < 0 and not na(entryPrice) and not na(initialRisk)
+    float currentProfit = entryPrice - close
+    float profitRatio = currentProfit / initialRisk
+    
+    // Step 1: Move to Break Even when profit reaches beRatio (0.5)
+    if not movedToBE and profitRatio >= beRatio
+        currentStopLoss := entryPrice  // Move SL to entry (break even)
+        movedToBE := true
+        strategy.exit("Exit Short", "Short", stop=currentStopLoss)
+    
+    // Step 2: PYRAMIDING - Add contracts at 1.5R and every 0.5R thereafter
+    if usePyramiding and movedToBE and profitRatio >= pyramidStartRatio
+        // Calculate how many pyramid levels we should have
+        levelsAvailable = math.floor((profitRatio - pyramidStartRatio) / pyramidInterval) + 1
+        
+        // Add new pyramid if we haven't reached this level yet
+        if levelsAvailable > pyramidLevels
+            strategy.entry("Short", strategy.short, qty=pyramidAddSize, comment="Add Short +" + str.tostring(pyramidAddSize))
+            pyramidLevels := pyramidLevels + 1
+            lastPyramidRatio := profitRatio
+            
+            // Move SL to 0.5R above current position after adding
+            currentStopLoss := close + (initialRisk * 0.5)
+            strategy.exit("Exit Short", "Short", stop=currentStopLoss)
+    
+    // Step 3: Continue trailing after pyramiding
+    if movedToBE and profitRatio >= trailRatio
+        trailingActive := true
+        float newTrailSL = ta.highest(high, swingLookback)
+        
+        // Only move stop loss down, never up
+        if newTrailSL < currentStopLoss
+            currentStopLoss := newTrailSL
+            strategy.exit("Exit Short", "Short", stop=currentStopLoss)
+
+// Track exit reasons for debug labels
+var string exitReason = ""
+var float exitPrice = na
+
+// Detect why position was closed
+if strategy.position_size == 0 and inPosition
+    // Determine exit reason
+    if not na(entryPrice) and not na(initialRisk)
+        float tpLevel = strategy.position_size[1] > 0 ? entryPrice + (initialRisk * riskRewardRatio) : entryPrice - (initialRisk * riskRewardRatio)
+        
+        // Check what caused the exit
+        if strategy.position_size[1] > 0  // Was Long
+            if close >= tpLevel or high >= tpLevel
+                exitReason := "TP HIT"
+                exitPrice := tpLevel
+            else if movedToBE and close <= entryPrice
+                exitReason := "BE STOP"
+                exitPrice := entryPrice
+            else if trailingActive
+                exitReason := "TRAIL STOP"
+                exitPrice := currentStopLoss
+            else
+                exitReason := "INIT SL"
+                exitPrice := currentStopLoss
+        else  // Was Short
+            if close <= tpLevel or low <= tpLevel
+                exitReason := "TP HIT"
+                exitPrice := tpLevel
+            else if movedToBE and close >= entryPrice
+                exitReason := "BE STOP"
+                exitPrice := entryPrice
+            else if trailingActive
+                exitReason := "TRAIL STOP"
+                exitPrice := currentStopLoss
+            else
+                exitReason := "INIT SL"
+                exitPrice := currentStopLoss
+        
+        // Create debug label showing exit reason
+        exitColor = exitReason == "TP HIT" ? color.green : exitReason == "BE STOP" ? color.blue : exitReason == "TRAIL STOP" ? color.orange : color.red
+        label.new(n, strategy.position_size[1] > 0 ? low : high, 
+             exitReason + "\n" + str.tostring(exitPrice, "#.##"), 
+             style = strategy.position_size[1] > 0 ? label.style_label_up : label.style_label_down,
+             color = exitColor, 
+             textcolor = color.white, 
+             size = size.small)
+    
+    // Reset variables
+    inPosition := false
+    currentStopLoss := na
+    entryPrice := na
+    initialRisk := na
+    movedToBE := false
+    trailingActive := false
+    pyramidLevels := 0
+    lastPyramidRatio := 0.0
+
+// Debug labels for SL state changes
+var label entryLabel = na
+var label beLabel = na
+var label trailLabel = na
+
+// Show entry info when position opens
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    // Delete old labels
+    if not na(entryLabel)
+        label.delete(entryLabel)
+    
+    direction = strategy.position_size > 0 ? "LONG" : "SHORT"
+    entryLabel := label.new(n, strategy.position_size > 0 ? low : high,
+         direction + " ENTRY\nSL: " + str.tostring(currentStopLoss, "#.##") + "\nRisk: " + str.tostring(initialRisk, "#.##"),
+         style = strategy.position_size > 0 ? label.style_label_up : label.style_label_down,
+         color = color.new(color.blue, 20),
+         textcolor = color.white,
+         size = size.tiny)
+
+// Show when moved to Break Even
+if strategy.position_size != 0 and movedToBE and not movedToBE[1]
+    beLabel := label.new(n, strategy.position_size > 0 ? low : high,
+         "→ BE\nSL: " + str.tostring(currentStopLoss, "#.##"),
+         style = strategy.position_size > 0 ? label.style_label_up : label.style_label_down,
+         color = color.new(color.purple, 20),
+         textcolor = color.white,
+         size = size.tiny)
+
+// Show when trailing becomes active
+if strategy.position_size != 0 and trailingActive and not trailingActive[1]
+    trailLabel := label.new(n, strategy.position_size > 0 ? low : high,
+         "→ TRAIL\nSL: " + str.tostring(currentStopLoss, "#.##"),
+         style = strategy.position_size > 0 ? label.style_label_up : label.style_label_down,
+         color = color.new(color.orange, 20),
+         textcolor = color.white,
+         size = size.tiny)
+
+//-----------------------------------------------------------------------------}
+//Plot Trade Markers
+//-----------------------------------------------------------------------------{
+// Mark entries and exits
+longEntry = canEnterLong
+shortEntry = canEnterShort
+positionClosed = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+plotshape(longEntry, "Long Entry", shape.triangleup, location.belowbar, color.new(color.green, 0), size=size.small)
+plotshape(shortEntry, "Short Entry", shape.triangledown, location.abovebar, color.new(color.red, 0), size=size.small)
+plotshape(positionClosed, "Exit", shape.xcross, location.belowbar, color.new(color.gray, 30), size=size.tiny)
+
+plot(strategy.position_size > 0 ? currentStopLoss : na, "Long SL", color=color.red, style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size < 0 ? currentStopLoss : na, "Short SL", color=color.red, style=plot.style_linebr, linewidth=2)
+
+// Visual indicator for daily loss limit and position sizing
+bgcolor(useDailyLossLimit and dailyLimitReached ? color.new(color.red, 85) : na, title="Daily Loss Limit Reached")
+
+// Show current time-based contract size with updated sessions
+int displayHour = hour(time)
+timeBgColor = useTimBasedSize and (displayHour >= 16 or displayHour < 7) ? color.new(color.blue, 97) : 
+              useTimBasedSize and displayHour >= 7 and displayHour < 16 ? color.new(color.green, 97) : na
+bgcolor(timeBgColor, title="Time-Based Sizing")
+
+// Session background colors for visual feedback
+sessionBgColor = useSessionFilter ? 
+     (inSession1 ? color.new(color.teal, 95) : 
+      inSession2 ? color.new(color.purple, 95) : 
+      inSession3 ? color.new(color.orange, 95) : na) : na
+bgcolor(sessionBgColor, title="Active Session")
+
+// Plot daily P&L and contract size info
+if barstate.islast
+    // Daily P&L Label
+    dailyPnLText = "Daily P&L: $" + str.tostring(currentDayPnL, "#.##") + (dailyLimitReached ? " ⛔ LIMIT" : "")
+    dailyColor = currentDayPnL >= 0 ? color.new(color.green, 20) : currentDayPnL <= -dailyLossLimit ? color.new(color.red, 20) : color.new(color.orange, 20)
+    label.new(n, high * 1.02, dailyPnLText, style=label.style_label_down, color=dailyColor, textcolor=color.white, size=size.normal)
+    
+    // Contract Size Label
+    if useTimBasedSize
+        int labelHour = hour(time)
+        sizeText = "Contracts: " + str.tostring(contractSize) + (labelHour >= 16 or labelHour < 7 ? " 🌙" : " ☀️")
+        label.new(n, high * 1.04, sizeText, style=label.style_label_down, color=color.new(color.blue, 30), textcolor=color.white, size=size.small)
+    
+    // Pyramid Level Label
+    if usePyramiding and pyramidLevels > 0
+        pyramidText = "Pyramid Level: " + str.tostring(pyramidLevels) + " | Ratio: " + str.tostring(lastPyramidRatio, "#.##") + "R"
+        label.new(n, high * 1.06, pyramidText, style=label.style_label_down, color=color.new(color.purple, 30), textcolor=color.white, size=size.small)
+    
+    // Active Session Label
+    if useSessionFilter
+        activeSession = inSession1 ? "Session 1" : inSession2 ? "Session 2" : inSession3 ? "Session 3" : "No Active Session"
+        sessionColor = inSession1 ? color.new(color.teal, 30) : inSession2 ? color.new(color.purple, 30) : inSession3 ? color.new(color.orange, 30) : color.new(color.gray, 30)
+        label.new(n, high * 1.08, activeSession, style=label.style_label_down, color=sessionColor, textcolor=color.white, size=size.small)
+
+//-----------------------------------------------------------------------------}
+//Timeframe Change
+//-----------------------------------------------------------------------------{
+bgcolor(bcol and tfCh ? color.new(color.silver, 93) : na)
+
+//-----------------------------------------------------------------------------}
+//Alerts
+//-----------------------------------------------------------------------------{
+alertcondition(brOutBl,'Bullish Breakout', 'Bullish Breakout')
+alertcondition(brOutBr,'Bearish Breakout', 'Bearish Breakout')
+
+//-----------------------------------------------------------------------------}
