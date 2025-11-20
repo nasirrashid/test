@@ -1,0 +1,24 @@
+{
+  "api_url": "https://api.topstepx.com",
+  "api_key": "YOUR_API_KEY_HERE",
+  "account_id": "YOUR_ACCOUNT_ID_HERE",
+  "webhook_port": 8000,
+  "webhook_secret": "YOUR_SECRET_KEY",
+  "night_contracts": 5,
+  "day_contracts": 2,
+  "day_start_hour": 7,
+  "day_end_hour": 16,
+  "daily_loss_limit": 1000.0,
+  "max_sl_points": 100.0,
+  "reduced_sl_points": 50.0,
+  "use_ngrok": true,
+  "ngrok_auth_token": "",
+  "symbol_map": {
+    "MNQZ2024": "MNQZ4",
+    "MESZ2024": "MESZ4",
+    "MNQ1!": "MNQZ4",
+    "MES1!": "MESZ4",
+    "NQ1!": "NQZ4",
+    "ES1!": "ESZ4"
+  }
+}

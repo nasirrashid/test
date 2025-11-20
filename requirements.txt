@@ -1,0 +1,18 @@
+# TradingView to TopstepX Automation - Requirements
+# Python 3.8+ required
+
+# Web framework for webhook server
+fastapi==0.104.1
+uvicorn==0.24.0
+
+# HTTP client for API calls
+requests==2.31.0
+
+# Data validation
+pydantic==2.5.2
+
+# GUI (included in Python standard library but listed for reference)
+# tkinter
+
+# Optional: for development
+python-dotenv==1.0.0
